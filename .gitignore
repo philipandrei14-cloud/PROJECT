@@ -1,0 +1,1820 @@
+import tkinter as tk
+from tkinter import ttk, messagebox, scrolledtext
+from datetime import datetime
+from typing import Dict, List, Optional, Any
+import re
+import json
+import os
+# serial (pyserial) is optional; try to import and fall back gracefully so the app
+# can run without the package or hardware.
+try:
+    import serial
+except Exception:  # ImportError or other issues
+    serial = None
+import threading
+import random
+
+
+class AttendanceSystem:
+    # Main class for Student Attendance Monitoring System!
+
+    def __init__(self):
+        # In-memory storage
+        self.teacher_credentials: Dict[str, str] = {}
+        self.student_roster: Dict[str, Dict] = {}
+        self.attendance_log: List[Dict] = []
+        self.active_teacher_username: Optional[str] = None
+
+        # File paths for JSON data
+        self.students_filepath = "students.json"
+        self.attendance_filepath = "attendance.json"
+        self.teachers_filepath = "teachers.json"
+
+        # Fingerbee serial settings (safe: just prints error if COM5 not found)
+        self.fingerbee_port = "COM5"  # adjust if ever needed
+        self.fingerbee_baud = 9600
+        self.fingerbee_device = None
+        self.fingerbee_thread = None
+        self.listening = False
+
+        # Load data from JSON files
+        self._load_data()
+
+    # ----------------- Fingerbee Serial Support -----------------z
+
+    def start_fingerbee(self, callback):
+        """
+        Start Fingerbee serial listener in background.
+        `callback` is a function that receives the scanned string.
+        """
+        # If pyserial isn't available, fail gracefully and do not try to open a port
+        if serial is None:
+            print("pyserial not installed or not available — skipping Fingerbee listener.")
+            return False
+
+        try:
+            self.fingerbee_device = serial.Serial(
+                self.fingerbee_port, self.fingerbee_baud, timeout=1
+            )
+            self.listening = True
+
+            self.fingerbee_thread = threading.Thread(
+                target=self._listen_fingerbee, args=(callback,), daemon=True
+            )
+            self.fingerbee_thread.start()
+            print("Fingerbee listener started.")
+            return True
+        except Exception as e:
+            # Safe: will not crash GUI if device/port not found
+            print(f"Fingerbee error: {e}")
+            return False
+
+    def stop_fingerbee(self):
+        self.listening = False
+        if self.fingerbee_device is not None:
+            try:
+                self.fingerbee_device.close()
+            except Exception:
+                pass
+            self.fingerbee_device = None
+
+    def _listen_fingerbee(self, callback):
+        """Background loop for reading fingerprint IDs from serial."""
+        while self.listening:
+            try:
+                if self.fingerbee_device and self.fingerbee_device.in_waiting:
+                    raw = (
+                        self.fingerbee_device.readline()
+                        .decode(errors="ignore")
+                        .strip()
+                    )
+                    if raw:
+                        print("Fingerbee scanned:", raw)
+                        callback(raw)
+            except Exception as e:
+                print(f"Serial read error: {e}")
+
+    # ----------------- Data Load / Save -----------------
+
+    def _load_data(self):
+        # Load teachers
+        if os.path.exists(self.teachers_filepath):
+            with open(self.teachers_filepath, "r") as f:
+                self.teacher_credentials = json.load(f)
+        else:
+            self.teacher_credentials = {"admin": "admin123", "teacher1": "pass123"}
+            self._save_teachers()
+
+        # Load students
+        if os.path.exists(self.students_filepath):
+            with open(self.students_filepath, "r") as f:
+                self.student_roster = json.load(f)
+        else:
+            # Initialize with sample data if file doesn't exist
+            # Use your requested defaults: section = 'bsit-02', year_level = '1'
+            sample_students = [
+                {"id": "03-01-2526-048486", "name": "Bryl", "section": "bsit-02", "year_level": "1"},
+                {"id": "03-01-2526-048485", "name": "Philip", "section": "bsit-02", "year_level": "1"},
+                {"id": "03-01-2526-048484", "name": "Elijah", "section": "bsit-02", "year_level": "1"},
+                {"id": "03-01-2526-048483", "name": "Kurt", "section": "bsit-02", "year_level": "1"},
+                {"id": "03-01-2526-048482", "name": "Nico", "section": "bsit-02", "year_level": "1"},
+            ]
+            for student in sample_students:
+                self.student_roster[student["id"]] = student
+            self._save_students()
+
+        # Load attendance records
+        if os.path.exists(self.attendance_filepath):
+            with open(self.attendance_filepath, "r") as f:
+                self.attendance_log = json.load(f)
+
+    def _save_students(self):
+        with open(self.students_filepath, "w") as f:
+            json.dump(self.student_roster, f, indent=4)
+
+    def _save_attendance(self):
+        with open(self.attendance_filepath, "w") as f:
+            json.dump(self.attendance_log, f, indent=4)
+
+    def _save_teachers(self):
+        with open(self.teachers_filepath, "w") as f:
+            json.dump(self.teacher_credentials, f, indent=4)
+
+    # ----------------- Teacher Auth -----------------
+
+    def authenticate_teacher(self, username: str, password: str) -> bool:
+        try:
+            if not username or not password:
+                return False
+
+            if (
+                username in self.teacher_credentials
+                and self.teacher_credentials[username] == password
+            ):
+                self.active_teacher_username = username
+                return True
+            return False
+        except Exception as e:
+            print(f"Authentication error: {e}")
+            return False
+
+    def register_teacher(
+        self, username: str, password: str, confirm_password: str
+    ) -> tuple[bool, str]:
+        try:
+            if not username or not password or not confirm_password:
+                return False, "All fields are required"
+
+            if len(username) < 3:
+                return False, "Username must be at least 3 characters long"
+
+            if len(password) < 6:
+                return False, "Password must be at least 6 characters long"
+
+            if password != confirm_password:
+                return False, "Passwords do not match"
+
+            if username in self.teacher_credentials:
+                return False, f"Username '{username}' already exists"
+
+            self.teacher_credentials[username] = password
+            self._save_teachers()
+            return True, "Teacher account created successfully"
+
+        except Exception as e:
+            return False, f"Error registering teacher: {str(e)}"
+
+    # ----------------- Students -----------------
+
+    def add_student(self, student_id: str, name: str, section: str, year_level: str) -> tuple[bool, str]:
+        try:
+            if not student_id or not name or not section or not year_level:
+                return False, "All fields are required"
+
+            if not re.match(r"^\d{2}-\d{2}-\d{4}-\d{6}$", student_id):
+                return (
+                    False,
+                    "Student ID must be in the format XX-XX-XXXX-XXXXXX (e.g., 03-01-2526-123456)",
+                )
+
+            if student_id in self.student_roster:
+                return False, f"Student ID {student_id} already exists"
+
+            if not name.replace(" ", "").isalpha():
+                return False, "Name should contain only letters and spaces"
+
+            if not section.strip():
+                return False, "Section cannot be empty"
+
+            if not str(year_level).strip().isdigit():
+                return False, "Year level should be a number"
+
+            self.student_roster[student_id] = {
+                "id": student_id,
+                "name": name.strip(),
+                "section": section.strip(),
+                "year_level": str(year_level).strip(),
+                # "fingerprint_id": None  # added when enrolled
+            }
+            self._save_students()
+            return True, "Student added successfully"
+
+        except Exception as e:
+            return False, f"Error adding student: {str(e)}"
+
+    def set_fingerprint(
+        self, student_id: str, fingerprint_id: str
+    ) -> tuple[bool, str]:
+        """Assign a fingerprint ID to a student."""
+        try:
+            if student_id not in self.student_roster:
+                return False, "Student not found"
+
+            fingerprint_id = fingerprint_id.strip()
+            if not fingerprint_id:
+                return False, "Fingerprint ID cannot be empty"
+
+            # Ensure uniqueness
+            for sid, info in self.student_roster.items():
+                if info.get("fingerprint_id") == fingerprint_id and sid != student_id:
+                    return False, f"Fingerprint already assigned to student ID {sid}"
+
+            self.student_roster[student_id]["fingerprint_id"] = fingerprint_id
+            self._save_students()
+            return True, "Fingerprint registered successfully"
+
+        except Exception as e:
+            return False, f"Error registering fingerprint: {str(e)}"
+
+    # ----------------- Attendance -----------------
+
+    def mark_attendance(self, student_id: str, status: str) -> tuple[bool, str]:
+        try:
+            if not student_id:
+                return False, "Student ID is required"
+
+            if student_id not in self.student_roster:
+                return False, f"Student ID {student_id} not found"
+
+            if status not in ["Present", "Absent", "Late"]:
+                return False, "Invalid attendance status"
+
+            today = datetime.now().strftime("%Y-%m-%d")
+
+            # Prevent duplicate same-status for today
+            for record in self.attendance_log:
+                if (
+                    record["student_id"] == student_id
+                    and record["date"] == today
+                    and record["status"] == status
+                ):
+                    return False, f"{status} already recorded for today"
+
+            new_record = {
+                "student_id": student_id,
+                "name": self.student_roster[student_id]["name"],
+                "section": self.student_roster[student_id].get("section", ""),
+                "year_level": self.student_roster[student_id].get("year_level", ""),
+                "status": status,
+                "date": today,
+                "time": datetime.now().strftime("%H:%M:%S"),
+                "marked_by": self.active_teacher_username,
+            }
+
+            self.attendance_log.append(new_record)
+            self._save_attendance()
+            return True, f"Attendance marked: {status}"
+
+        except Exception as e:
+            return False, f"Error marking attendance: {str(e)}"
+
+    def mark_attendance_auto(self, student_id: str) -> tuple[bool, str]:
+        """Automatically determine attendance status by current time and mark it.
+
+        Rules:
+        - before 08:00 => Present
+        - 08:00 through 08:15 inclusive => Present
+        - after 08:15 until 17:00 => Late
+        - 17:00 or later => Absent
+
+        The method will NOT create a new record if any attendance record already
+        exists today for the student (prevents duplicate recordings during the day).
+        """
+        try:
+            if student_id not in self.student_roster:
+                return False, f"Student ID {student_id} not found"
+
+            now = datetime.now()
+            minutes = now.hour * 60 + now.minute
+
+            # thresholds (minutes from midnight)
+            start_present = 8 * 60  # 08:00 => 480
+            present_end = 8 * 60 + 15  # 08:15 => 495
+            absent_start = 17 * 60  # 17:00 => 1020
+
+            if minutes < start_present:
+                status = "Present"
+            elif start_present <= minutes <= present_end:
+                status = "Present"
+            elif present_end < minutes < absent_start:
+                status = "Late"
+            else:  # minutes >= absent_start
+                status = "Absent"
+
+            today = now.strftime("%Y-%m-%d")
+
+            # if any record exists today for the student, do not add another
+            for record in self.attendance_log:
+                if record.get("student_id") == student_id and record.get("date") == today:
+                    return False, f"Attendance already recorded for today ({record.get('status')})."
+
+            # otherwise create a new record using existing mark_attendance to reuse saving logic
+            return self.mark_attendance(student_id, status)
+
+        except Exception as e:
+            return False, f"Error in auto attendance: {str(e)}"
+
+    # ----------------- Reports / Stats -----------------
+
+    def get_student_attendance_history(self, student_id: str) -> List[Dict]:
+        try:
+            return [
+                record
+                for record in self.attendance_log
+                if record["student_id"] == student_id
+            ]
+        except Exception as e:
+            print(f"Error retrieving history: {e}")
+            return []
+
+    def get_daily_report(self, date: str = None) -> List[Dict]:
+        try:
+            if date is None:
+                date = datetime.now().strftime("%Y-%m-%d")
+            return [record for record in self.attendance_log if record["date"] == date]
+        except Exception as e:
+            print(f"Error generating report: {e}")
+            return []
+
+    def get_statistics(self) -> Dict[str, Any]:
+        try:
+            total_students = len(self.student_roster)
+            total_records = len(self.attendance_log)
+
+            today = datetime.now().strftime("%Y-%m-%d")
+            today_records = [r for r in self.attendance_log if r.get("date") == today]
+
+            if today_records:
+                present_today = sum(1 for r in today_records if r.get("status") == "Present")
+                absent_today = sum(1 for r in today_records if r.get("status") == "Absent")
+                late_today = sum(1 for r in today_records if r.get("status") == "Late")
+            else:
+                present_today, absent_today, late_today = 0, 0, 0
+
+            return {
+                "total_students": total_students,
+                "total_records": total_records,
+                "present_today": int(present_today),
+                "absent_today": int(absent_today),
+                "late_today": int(late_today),
+                "attendance_rate": round(
+                    (float(present_today) / total_students * 100), 2
+                )
+                if total_students > 0
+                else 0,
+            }
+        except Exception as e:
+            print(f"Error calculating statistics: {e}")
+            return {}
+
+
+class AttendanceGUI:
+    # GUI class for Attendance System
+
+    def __init__(self):
+        self.attendance_system = AttendanceSystem()
+        self.root = tk.Tk()
+        self.root.title("Student Attendance Monitoring System")
+        self.root.geometry("900x700")
+        self.root.resizable(True, True)
+
+        # Color scheme
+        self.bg_color = "#f0f0f0"
+        self.primary_color = "#2196F3"
+        self.success_color = "#4CAF50"
+        self.danger_color = "#f44336"
+        self.text_color = "#333333"
+
+        # Fingerprint enrollment state
+        self.enroll_mode = False
+        self.enroll_target_student_id = None
+        self.enroll_status_label = None
+
+        # Automatic fingerprint attendance toggle (on by default)
+        # main behavior: fingerprint scans will ALWAYS attempt automatic marking
+        # using time windows. The toggle remains for compatibility/UI.
+        self.auto_fingerprint_attendance = True
+
+        self.root.configure(bg=self.bg_color)
+
+        # UI element to show latest fingerprint scan / status
+        self.fp_scan_status_label = None
+
+        self.show_login_screen()
+
+    # ----------------- Utility -----------------
+
+    def clear_window(self):
+        for widget in self.root.winfo_children():
+            widget.destroy()
+
+    def clear_content_area(self):
+        for widget in self.content_area.winfo_children():
+            widget.destroy()
+
+    def set_fp_scan_status(self, text: str, fg: str = None, timeout: int = 3000):
+        """Update the small fingerprint scan status label in the GUI.
+
+        - text: message to show
+        - fg: optional foreground color (e.g., 'green', 'red')
+        - timeout: ms after which the label returns to 'Idle' (0 = persist)
+        """
+        lbl = getattr(self, "fp_scan_status_label", None)
+        if not lbl:
+            return
+
+        # configure colors if provided
+        config = {"text": text}
+        if fg:
+            config["fg"] = fg
+
+        def _set():
+            try:
+                lbl.config(**config)
+            except Exception:
+                pass
+
+        # update on the GUI thread
+        self.root.after(0, _set)
+
+        if timeout and timeout > 0:
+            # restore to Idle after timeout
+            def _reset():
+                try:
+                    lbl.config(text="Idle", fg=self.text_color)
+                except Exception:
+                    pass
+
+            self.root.after(timeout, _reset)
+
+    # ----------------- Auth Screens -----------------
+
+    def show_register_screen(self):
+        self.clear_window()
+
+        register_frame = tk.Frame(self.root, bg="white", padx=40, pady=40)
+        register_frame.place(relx=0.5, rely=0.5, anchor="center")
+
+        tk.Label(
+            register_frame,
+            text="Attendance System",
+            font=("Arial", 24, "bold"),
+            bg="white",
+            fg=self.primary_color,
+        ).grid(row=0, column=0, columnspan=2, pady=(0, 20))
+
+        tk.Label(
+            register_frame,
+            text="Create Teacher Account",
+            font=("Arial", 12),
+            bg="white",
+            fg=self.text_color,
+        ).grid(row=1, column=0, columnspan=2, pady=(0, 20))
+
+        tk.Label(register_frame, text="Username:", font=("Arial", 11), bg="white").grid(
+            row=2, column=0, sticky="w", pady=5
+        )
+        username_entry = tk.Entry(register_frame, font=("Arial", 11), width=25)
+        username_entry.grid(row=2, column=1, pady=5, padx=(10, 0))
+
+        tk.Label(register_frame, text="Password:", font=("Arial", 11), bg="white").grid(
+            row=3, column=0, sticky="w", pady=5
+        )
+        password_entry = tk.Entry(
+            register_frame, font=("Arial", 11), width=25, show="*"
+        )
+        password_entry.grid(row=3, column=1, pady=5, padx=(10, 0))
+
+        tk.Label(
+            register_frame, text="Confirm Password:", font=("Arial", 11), bg="white"
+        ).grid(row=4, column=0, sticky="w", pady=5)
+        confirm_password_entry = tk.Entry(
+            register_frame, font=("Arial", 11), width=25, show="*"
+        )
+        confirm_password_entry.grid(row=4, column=1, pady=5, padx=(10, 0))
+
+        def handle_register():
+            username = username_entry.get().strip()
+            password = password_entry.get().strip()
+            confirm_password = confirm_password_entry.get().strip()
+            success, message = self.attendance_system.register_teacher(
+                username, password, confirm_password
+            )
+            if success:
+                messagebox.showinfo("Success", message + "\nYou can now login.")
+                self.show_login_screen()
+            else:
+                messagebox.showerror("Error", message)
+
+        tk.Button(
+            register_frame,
+            text="Register",
+            font=("Arial", 12, "bold"),
+            bg=self.success_color,
+            fg="white",
+            width=20,
+            height=2,
+            cursor="hand2",
+            command=handle_register,
+        ).grid(row=5, column=0, columnspan=2, pady=20)
+
+        tk.Button(
+            register_frame,
+            text="Back to Login",
+            font=("Arial", 10),
+            bg=self.primary_color,
+            fg="white",
+            width=20,
+            height=1,
+            cursor="hand2",
+            command=self.show_login_screen,
+        ).grid(row=6, column=0, columnspan=2, pady=5)
+
+        confirm_password_entry.bind("<Return>", lambda e: handle_register())
+
+    def show_login_screen(self):
+        self.clear_window()
+
+        login_frame = tk.Frame(self.root, bg="white", padx=40, pady=40)
+        login_frame.place(relx=0.5, rely=0.5, anchor="center")
+
+        tk.Label(
+            login_frame,
+            text="Attendance System",
+            font=("Arial", 24, "bold"),
+            bg="white",
+            fg=self.primary_color,
+        ).grid(row=0, column=0, columnspan=2, pady=(0, 20))
+
+        tk.Label(
+            login_frame,
+            text="Teacher Login",
+            font=("Arial", 12),
+            bg="white",
+            fg=self.text_color,
+        ).grid(row=1, column=0, columnspan=2, pady=(0, 20))
+
+        tk.Label(login_frame, text="Username:", font=("Arial", 11), bg="white").grid(
+            row=2, column=0, sticky="w", pady=5
+        )
+        self.username_entry = tk.Entry(login_frame, font=("Arial", 11), width=25)
+        self.username_entry.grid(row=2, column=1, pady=5, padx=(10, 0))
+
+        tk.Label(login_frame, text="Password:", font=("Arial", 11), bg="white").grid(
+            row=3, column=0, sticky="w", pady=5
+        )
+        self.password_entry = tk.Entry(
+            login_frame, font=("Arial", 11), width=25, show="*"
+        )
+        self.password_entry.grid(row=3, column=1, pady=5, padx=(10, 0))
+
+        tk.Button(
+            login_frame,
+            text="Login",
+            font=("Arial", 12, "bold"),
+            bg=self.primary_color,
+            fg="white",
+            width=20,
+            height=2,
+            cursor="hand2",
+            command=self.handle_login,
+        ).grid(row=4, column=0, columnspan=2, pady=20)
+
+        tk.Button(
+            login_frame,
+            text="Create New Account",
+            font=("Arial", 11),
+            bg=self.success_color,
+            fg="white",
+            width=20,
+            height=1,
+            cursor="hand2",
+            command=self.show_register_screen,
+        ).grid(row=5, column=0, columnspan=2, pady=5)
+
+        self.password_entry.bind("<Return>", lambda e: self.handle_login())
+
+    def handle_login(self):
+        username = self.username_entry.get().strip()
+        password = self.password_entry.get().strip()
+
+        if self.attendance_system.authenticate_teacher(username, password):
+            messagebox.showinfo("Success", f"Welcome, {username}!")
+            self.show_main_dashboard()
+        else:
+            messagebox.showerror("Error", "Invalid username or password")
+            self.password_entry.delete(0, tk.END)
+
+    # ----------------- Main Dashboard -----------------
+
+    def show_main_dashboard(self):
+        self.clear_window()
+
+        header_frame = tk.Frame(self.root, bg=self.primary_color, height=80)
+        header_frame.pack(fill="x")
+        header_frame.pack_propagate(False)
+
+        tk.Label(
+            header_frame,
+            text="Student Attendance Monitoring System",
+            font=("Arial", 20, "bold"),
+            bg=self.primary_color,
+            fg="white",
+        ).pack(side="left", padx=20, pady=20)
+
+        tk.Button(
+            header_frame,
+            text="Logout",
+            font=("Arial", 10),
+            bg=self.danger_color,
+            fg="white",
+            cursor="hand2",
+            command=self.handle_logout,
+        ).pack(side="right", padx=20)
+
+        tk.Label(
+            header_frame,
+            text=f"Logged in as: {self.attendance_system.active_teacher_username}",
+            font=("Arial", 10),
+            bg=self.primary_color,
+            fg="white",
+        ).pack(side="right", padx=20)
+
+        content_frame = tk.Frame(self.root, bg=self.bg_color)
+        content_frame.pack(fill="both", expand=True, padx=20, pady=20)
+
+        # Left menu
+        menu_frame = tk.Frame(content_frame, bg="white", width=200)
+        menu_frame.pack(side="left", fill="y", padx=(0, 10))
+        menu_frame.pack_propagate(False)
+
+        tk.Label(menu_frame, text="Menu", font=("Arial", 14, "bold"), bg="white").pack(
+            pady=20
+        )
+
+        menu_buttons = [
+            ("Add Student", self.show_add_student),
+            ("View Students", self.show_view_students),
+            ("Daily Report", self.show_daily_report),
+            ("Fingerprint Attendance", self.show_fingerprint_attendance),
+            ("Student History", self.show_student_history),
+            ("Statistics", self.show_statistics),
+            ("Register Fingerprint", self.show_register_fingerprint),
+        ]
+
+        for text, command in menu_buttons:
+            tk.Button(
+                menu_frame,
+                text=text,
+                font=("Arial", 11),
+                bg=self.primary_color,
+                fg="white",
+                width=18,
+                height=2,
+                cursor="hand2",
+                command=command,
+            ).pack(pady=5, padx=10)
+
+        # Fingerprint scans are handled automatically for attendance by design.
+        # (Removed a manual ON/OFF toggle to keep behavior consistent.)
+
+        # Right content area
+        self.content_area = tk.Frame(content_frame, bg="white")
+        self.content_area.pack(side="right", fill="both", expand=True)
+
+        # Default view
+        self.show_statistics()
+
+        # Try to start Fingerbee listener (safe if device not found)
+        started = self.attendance_system.start_fingerbee(self.handle_fingerprint_scan)
+
+        # Create a small fingerprint status area (shows scans) when dashboard loaded
+        # We create it at the top-right corner of the content area so it's visible
+        status_frame = tk.Frame(self.content_area, bg="white")
+        status_frame.pack(fill="x", padx=10, pady=(8, 0))
+        tk.Label(status_frame, text="Fingerprint status:", bg="white", font=("Arial", 10)).pack(side="left")
+        start_text = "Listening on device" if started else "No reader (simulation)"
+        self.fp_scan_status_label = tk.Label(
+            status_frame,
+            text=start_text,
+            bg="#f0f0f0",
+            fg=(self.success_color if started else "#888888"),
+            font=("Arial", 10, "bold"),
+            padx=8,
+        )
+        self.fp_scan_status_label.pack(side="left", padx=(8, 0))
+
+    def handle_logout(self):
+        if messagebox.askyesno("Logout", "Are you sure you want to logout?"):
+            self.attendance_system.active_teacher_username = None
+            self.attendance_system.stop_fingerbee()
+            self.show_login_screen()
+
+    # fingerprint scans are processed automatically; no toggle needed
+
+    # ----------------- Mark Attendance -----------------
+
+    def show_mark_attendance(self):
+        self.clear_content_area()
+
+        tk.Label(
+            self.content_area,
+            text="Mark Attendance",
+            font=("Arial", 18, "bold"),
+            bg="white",
+        ).pack(pady=20)
+
+        form_frame = tk.Frame(self.content_area, bg="white")
+        form_frame.pack(pady=20)
+
+        # Search bar
+        tk.Label(form_frame, text="Search Student:", font=("Arial", 11), bg="white").grid(
+            row=0, column=0, sticky="w", pady=10, padx=5
+        )
+        search_entry = tk.Entry(form_frame, font=("Arial", 11), width=25)
+        search_entry.grid(row=0, column=1, pady=10, padx=5)
+
+        # Student list
+        tk.Label(form_frame, text="Students:", font=("Arial", 11), bg="white").grid(
+            row=1, column=0, sticky="nw", pady=10, padx=5
+        )
+        listbox_frame = tk.Frame(form_frame, bg="white")
+        listbox_frame.grid(row=1, column=1, pady=10, padx=5, sticky="nsew")
+
+        scrollbar = ttk.Scrollbar(listbox_frame)
+        scrollbar.pack(side="right", fill="y")
+
+        student_listbox = tk.Listbox(
+            listbox_frame,
+            font=("Arial", 10),
+            height=8,
+            width=25,
+            yscrollcommand=scrollbar.set,
+        )
+        student_listbox.pack(side="left", fill="both", expand=True)
+        scrollbar.config(command=student_listbox.yview)
+
+        # Student ID field
+        tk.Label(form_frame, text="Student ID:", font=("Arial", 11), bg="white").grid(
+            row=2, column=0, sticky="w", pady=10, padx=5
+        )
+        student_id_entry = tk.Entry(form_frame, font=("Arial", 11), width=25)
+        student_id_entry.grid(row=2, column=1, pady=10, padx=5)
+
+        # Status
+        tk.Label(form_frame, text="Status:", font=("Arial", 11), bg="white").grid(
+            row=3, column=0, sticky="w", pady=10, padx=5
+        )
+        status_var = tk.StringVar(value="Present")
+        status_frame = tk.Frame(form_frame, bg="white")
+        status_frame.grid(row=3, column=1, pady=10, padx=5, sticky="w")
+
+        for status in ["Present", "Absent", "Late"]:
+            tk.Radiobutton(
+                status_frame,
+                text=status,
+                variable=status_var,
+                value=status,
+                font=("Arial", 10),
+                bg="white",
+            ).pack(side="left", padx=5)
+
+        def update_student_list(search_text=""):
+            student_listbox.delete(0, tk.END)
+            search_text = search_text.strip().lower()
+
+            for sid, info in self.attendance_system.student_roster.items():
+                name = info.get("name", "").lower()
+                if not search_text or search_text in name or search_text in sid:
+                    display_text = f"{info.get('name', 'Unknown')} ({sid})"
+                    student_listbox.insert(tk.END, display_text)
+
+        def on_search_change(event=None):
+            update_student_list(search_entry.get())
+
+        def on_student_select(event=None):
+            selection = student_listbox.curselection()
+            if selection:
+                selected_text = student_listbox.get(selection[0])
+                sid = selected_text.split("(")[-1].rstrip(")")
+                student_id_entry.delete(0, tk.END)
+                student_id_entry.insert(0, sid)
+
+        search_entry.bind("<KeyRelease>", on_search_change)
+        student_listbox.bind("<Double-Button-1>", on_student_select)
+        update_student_list()
+
+        def mark_attendance():
+            student_id = student_id_entry.get().strip()
+            status = status_var.get()
+            success, message = self.attendance_system.mark_attendance(
+                student_id, status
+            )
+            if success:
+                messagebox.showinfo("Success", message)
+                student_id_entry.delete(0, tk.END)
+                search_entry.delete(0, tk.END)
+                update_student_list()
+            else:
+                messagebox.showerror("Error", message)
+
+        tk.Button(
+            form_frame,
+            text="Mark Attendance",
+            font=("Arial", 12, "bold"),
+            bg=self.success_color,
+            fg="white",
+            width=20,
+            height=2,
+            cursor="hand2",
+            command=mark_attendance,
+        ).grid(row=4, column=0, columnspan=2, pady=20)
+
+        # ---------- SILENT AUTO-SCAN (ONE FAKE FINGERPRINT) ----------
+        def auto_scan_once():
+            fake_fp = self.simulate_random_fingerprint()
+            self.handle_fingerprint_scan(fake_fp)
+
+        # 1.5 seconds after opening Mark Attendance, simulate one scan
+        self.root.after(1500, auto_scan_once)
+
+    # ----------------- Register Fingerprint Screen -----------------
+
+    def show_register_fingerprint(self):
+        """Screen to assign a fingerprint scan to a student."""
+        self.clear_content_area()
+
+        tk.Label(
+            self.content_area,
+            text="Register Fingerprint",
+            font=("Arial", 18, "bold"),
+            bg="white",
+        ).pack(pady=20)
+
+        form_frame = tk.Frame(self.content_area, bg="white")
+        form_frame.pack(pady=20)
+
+        # Search + list of students
+        tk.Label(form_frame, text="Search Student:", font=("Arial", 11), bg="white").grid(
+            row=0, column=0, sticky="w", pady=10, padx=5
+        )
+        search_entry = tk.Entry(form_frame, font=("Arial", 11), width=25)
+        search_entry.grid(row=0, column=1, pady=10, padx=5)
+
+        tk.Label(form_frame, text="Students:", font=("Arial", 11), bg="white").grid(
+            row=1, column=0, sticky="nw", pady=10, padx=5
+        )
+        listbox_frame = tk.Frame(form_frame, bg="white")
+        listbox_frame.grid(row=1, column=1, pady=10, padx=5, sticky="nsew")
+
+        scrollbar = ttk.Scrollbar(listbox_frame)
+        scrollbar.pack(side="right", fill="y")
+        student_listbox = tk.Listbox(
+            listbox_frame,
+            font=("Arial", 10),
+            height=8,
+            width=25,
+            yscrollcommand=scrollbar.set,
+        )
+        student_listbox.pack(side="left", fill="both", expand=True)
+        scrollbar.config(command=student_listbox.yview)
+
+        # Selected student ID
+        tk.Label(form_frame, text="Student ID:", font=("Arial", 11), bg="white").grid(
+            row=2, column=0, sticky="w", pady=10, padx=5
+        )
+        student_id_entry = tk.Entry(form_frame, font=("Arial", 11), width=25)
+        student_id_entry.grid(row=2, column=1, pady=10, padx=5)
+
+        # Current fingerprint
+        tk.Label(form_frame, text="Current Fingerprint ID:", font=("Arial", 11), bg="white").grid(
+            row=3, column=0, sticky="w", pady=10, padx=5
+        )
+        current_fp_label = tk.Label(
+            form_frame, text="None", font=("Arial", 11), bg="white", fg="gray"
+        )
+        current_fp_label.grid(row=3, column=1, sticky="w", pady=10, padx=5)
+
+        # Status label for enrollment
+        self.enroll_status_label = tk.Label(
+            form_frame,
+            text="Select a student, then click 'Start Enrollment'.",
+            font=("Arial", 10),
+            bg="white",
+            fg="gray",
+            wraplength=350,
+            justify="left",
+        )
+        self.enroll_status_label.grid(row=4, column=0, columnspan=2, pady=10, padx=5)
+
+        def update_student_list(search_text=""):
+            student_listbox.delete(0, tk.END)
+            search_text = search_text.strip().lower()
+
+            for sid, info in self.attendance_system.student_roster.items():
+                name = info.get("name", "").lower()
+                if not search_text or search_text in name or search_text in sid:
+                    display = f"{info.get('name', 'Unknown')} ({sid})"
+                    student_listbox.insert(tk.END, display)
+
+        def on_search_change(event=None):
+            update_student_list(search_entry.get())
+
+        def on_student_select(event=None):
+            selection = student_listbox.curselection()
+            if not selection:
+                return
+            selected_text = student_listbox.get(selection[0])
+            sid = selected_text.split("(")[-1].rstrip(")")
+
+            student_id_entry.delete(0, tk.END)
+            student_id_entry.insert(0, sid)
+
+            fp = self.attendance_system.student_roster.get(sid, {}).get(
+                "fingerprint_id"
+            )
+            current_fp_label.config(text=fp if fp else "None")
+
+        search_entry.bind("<KeyRelease>", on_search_change)
+        student_listbox.bind("<Button-1>", on_student_select)
+        update_student_list()
+
+        def start_enrollment():
+            sid = student_id_entry.get().strip()
+            if not sid:
+                messagebox.showwarning("Warning", "Please select a student first.")
+                return
+            if sid not in self.attendance_system.student_roster:
+                messagebox.showerror("Error", f"Student ID {sid} not found.")
+                return
+
+            # Start enrollment (switch app into enroll mode). The app will now
+            # wait for the next fingerprint scan to assign to the selected student.
+            self.enroll_mode = True
+            self.enroll_target_student_id = sid
+            self.enroll_status_label.config(
+                text=(
+                    f"Scanning for fingerprint to enroll for {sid}. \n"
+                    "Please place the student's finger on the reader now.\n"
+                    "If you don't have hardware, use 'Simulate Scan' below."
+                ),
+                fg="blue",
+            )
+
+            # If we have a real serial device and it's not listening yet, try to start it
+            # (safe because start_fingerbee returns early if serial is unavailable)
+            # This is non-blocking and will not interrupt the GUI.
+            self.attendance_system.start_fingerbee(self.handle_fingerprint_scan)
+
+        def cancel_enrollment():
+            # Cancel enrollment mode
+            if not self.enroll_mode:
+                messagebox.showinfo("Cancel", "No enrollment in progress.")
+                return
+            self.enroll_mode = False
+            self.enroll_target_student_id = None
+            self.enroll_status_label.config(
+                text="Enrollment cancelled.", fg="gray"
+            )
+
+        def simulate_enroll():
+            # Helper to simulate a fingerprint scan while in enrollment mode
+            if not self.enroll_mode or not self.enroll_target_student_id:
+                messagebox.showwarning(
+                    "Warning",
+                    "Start enrollment for a specific student first (select then 'Start Scan').",
+                )
+                return
+
+            fake_fp = self.simulate_random_fingerprint()
+            # Deliver simulated fingerprint as if scanned by device
+            self.handle_fingerprint_scan(fake_fp)
+
+        # Enrollment controls: start scan (uses device if available), simulate scan, cancel
+        control_frame = tk.Frame(form_frame, bg="white")
+        control_frame.grid(row=5, column=0, columnspan=2, pady=20)
+
+        tk.Button(
+            control_frame,
+            text="Start Scan (Enroll)",
+            font=("Arial", 12, "bold"),
+            bg=self.primary_color,
+            fg="white",
+            width=18,
+            height=2,
+            cursor="hand2",
+            command=start_enrollment,
+        ).pack(side="left", padx=3)
+
+        tk.Button(
+            control_frame,
+            text="Simulate Scan",
+            font=("Arial", 12, "bold"),
+            bg=self.success_color,
+            fg="white",
+            width=14,
+            height=2,
+            cursor="hand2",
+            command=simulate_enroll,
+        ).pack(side="left", padx=3)
+
+        tk.Button(
+            control_frame,
+            text="Cancel",
+            font=("Arial", 12, "bold"),
+            bg=self.danger_color,
+            fg="white",
+            width=10,
+            height=2,
+            cursor="hand2",
+            command=cancel_enrollment,
+        ).pack(side="left", padx=3)
+
+    # ----------------- Fingerprint Attendance Screen -----------------
+
+    def show_fingerprint_attendance(self):
+        """Live fingerprint attendance UI (start/stop scanning, simulate scans).
+
+        This screen is separate from registration: scans here are treated as
+        attendance inputs and will auto-mark students if matched.
+        """
+        self.clear_content_area()
+
+        tk.Label(
+            self.content_area,
+            text="Fingerprint Attendance",
+            font=("Arial", 18, "bold"),
+            bg="white",
+        ).pack(pady=20)
+
+        info_frame = tk.Frame(self.content_area, bg="white")
+        info_frame.pack(pady=5)
+
+        status_label = tk.Label(
+            info_frame,
+            text="Status: Idle",
+            bg="white",
+            fg=self.text_color,
+            font=("Arial", 11),
+        )
+        status_label.pack(side="left", padx=(0, 8))
+
+        log_frame = tk.Frame(self.content_area, bg="white")
+        log_frame.pack(fill="both", expand=True, padx=20, pady=10)
+
+        # Scrolled area that shows recent scans
+        log_widget = scrolledtext.ScrolledText(log_frame, height=12, font=("Consolas", 10))
+        log_widget.pack(fill="both", expand=True)
+        log_widget.insert(tk.END, "Ready for scans. Use Start to listen to a device or Simulate Scan.\n")
+        log_widget.config(state=tk.NORMAL)
+
+        # Expose to the handler so scanned items are appended
+        self.fp_attendance_log = log_widget
+
+        controls = tk.Frame(self.content_area, bg="white")
+        controls.pack(pady=10)
+
+        def start_scanning():
+            ok = self.attendance_system.start_fingerbee(self.handle_fingerprint_scan)
+            if ok:
+                status_label.config(text="Status: Listening (serial)", fg=self.success_color)
+            else:
+                status_label.config(text="Status: No device — simulation only", fg="orange")
+
+        def stop_scanning():
+            self.attendance_system.stop_fingerbee()
+            status_label.config(text="Status: Stopped", fg=self.text_color)
+
+        def simulate_scan():
+            fake = self.simulate_random_fingerprint()
+            # show in log and feed to handler
+            ts = datetime.now().strftime("%H:%M:%S")
+            try:
+                log_widget.insert(tk.END, f"{ts} - Simulated: {fake}\n")
+                log_widget.see(tk.END)
+            except Exception:
+                pass
+            self.handle_fingerprint_scan(fake)
+
+        tk.Button(
+            controls,
+            text="Start Scanning",
+            font=("Arial", 11),
+            bg=self.primary_color,
+            fg="white",
+            cursor="hand2",
+            command=start_scanning,
+            width=16,
+        ).pack(side="left", padx=6)
+
+        tk.Button(
+            controls,
+            text="Stop Scanning",
+            font=("Arial", 11),
+            bg="#888888",
+            fg="white",
+            cursor="hand2",
+            command=stop_scanning,
+            width=12,
+        ).pack(side="left", padx=6)
+
+        tk.Button(
+            controls,
+            text="Simulate Scan",
+            font=("Arial", 11),
+            bg=self.success_color,
+            fg="white",
+            cursor="hand2",
+            command=simulate_scan,
+            width=12,
+        ).pack(side="left", padx=6)
+
+        tk.Button(
+            controls,
+            text="Back",
+            font=("Arial", 11),
+            bg="#eeeeee",
+            fg="#333333",
+            cursor="hand2",
+            command=self.show_main_dashboard,
+            width=10,
+        ).pack(side="left", padx=6)
+
+    # ----------------- Add Student -----------------
+
+    def show_add_student(self):
+        self.clear_content_area()
+
+        tk.Label(
+            self.content_area,
+            text="Add New Student",
+            font=("Arial", 18, "bold"),
+            bg="white",
+        ).pack(pady=20)
+
+        form_frame = tk.Frame(self.content_area, bg="white")
+        form_frame.pack(pady=20)
+
+        tk.Label(form_frame, text="Student ID:", font=("Arial", 11), bg="white").grid(
+            row=0, column=0, sticky="w", pady=10, padx=5
+        )
+        student_id_entry = tk.Entry(form_frame, font=("Arial", 11), width=25)
+        student_id_entry.grid(row=0, column=1, pady=10, padx=5)
+
+        tk.Label(form_frame, text="Name:", font=("Arial", 11), bg="white").grid(
+            row=1, column=0, sticky="w", pady=10, padx=5
+        )
+        name_entry = tk.Entry(form_frame, font=("Arial", 11), width=25)
+        name_entry.grid(row=1, column=1, pady=10, padx=5)
+
+        tk.Label(form_frame, text="Section:", font=("Arial", 11), bg="white").grid(
+            row=2, column=0, sticky="w", pady=10, padx=5
+        )
+        section_entry = tk.Entry(form_frame, font=("Arial", 11), width=25)
+        section_entry.grid(row=2, column=1, pady=10, padx=5)
+
+        tk.Label(form_frame, text="Year Level:", font=("Arial", 11), bg="white").grid(
+            row=3, column=0, sticky="w", pady=10, padx=5
+        )
+        year_entry = tk.Entry(form_frame, font=("Arial", 11), width=25)
+        year_entry.grid(row=3, column=1, pady=10, padx=5)
+
+        def add_student():
+            student_id = student_id_entry.get().strip()
+            name = name_entry.get().strip()
+            section = section_entry.get().strip()
+            year_level = year_entry.get().strip()
+
+            success, message = self.attendance_system.add_student(
+                student_id, name, section, year_level
+            )
+            if success:
+                messagebox.showinfo("Success", message)
+                student_id_entry.delete(0, tk.END)
+                name_entry.delete(0, tk.END)
+                section_entry.delete(0, tk.END)
+                year_entry.delete(0, tk.END)
+            else:
+                messagebox.showerror("Error", message)
+
+        tk.Button(
+            form_frame,
+            text="Add Student",
+            font=("Arial", 12, "bold"),
+            bg=self.success_color,
+            fg="white",
+            width=20,
+            height=2,
+            cursor="hand2",
+            command=add_student,
+        ).grid(row=4, column=0, columnspan=2, pady=20)
+
+    # ----------------- View Students -----------------
+
+    def show_view_students(self):
+        self.clear_content_area()
+
+        tk.Label(
+            self.content_area,
+            text="All Students",
+            font=("Arial", 18, "bold"),
+            bg="white",
+        ).pack(pady=20)
+
+        search_frame = tk.Frame(self.content_area, bg="white")
+        search_frame.pack(pady=5, padx=20, fill="x")
+
+        tk.Label(search_frame, text="Search Student:", font=("Arial", 11), bg="white").pack(
+            side="left", padx=(0, 5)
+        )
+        search_entry = tk.Entry(search_frame, font=("Arial", 11), width=30)
+        search_entry.pack(side="left")
+
+        tree_frame = tk.Frame(self.content_area, bg="white")
+        tree_frame.pack(pady=10, padx=20, fill="both", expand=True)
+
+        scrollbar = ttk.Scrollbar(tree_frame)
+        scrollbar.pack(side="right", fill="y")
+
+        tree = ttk.Treeview(
+            tree_frame,
+            columns=("ID", "Name", "Section", "Year"),
+            show="headings",
+            yscrollcommand=scrollbar.set,
+            height=15,
+        )
+        tree.heading("ID", text="Student ID")
+        tree.heading("Name", text="Name")
+        tree.heading("Section", text="Section")
+        tree.heading("Year", text="Year Level")
+
+        tree.column("ID", width=150)
+        tree.column("Name", width=250)
+        tree.column("Section", width=120)
+        tree.column("Year", width=80)
+
+        tree.pack(side="left", fill="both", expand=True)
+        scrollbar.config(command=tree.yview)
+
+        total_label = tk.Label(
+            self.content_area,
+            text="",
+            font=("Arial", 12, "bold"),
+            bg="white",
+        )
+        total_label.pack(pady=10)
+
+        
+
+        def update_student_view(search_text=""):
+            for item in tree.get_children():
+                tree.delete(item)
+
+            search_text = search_text.strip().lower()
+            filtered_students = 0
+            for sid, student in self.attendance_system.student_roster.items():
+                name = student.get("name", "").lower()
+                if not search_text or search_text in name or search_text in sid:
+                    tree.insert(
+                        "",
+                        "end",
+                        values=(
+                            student["id"],
+                            student["name"],
+                            student.get("section", ""),
+                            student.get("year_level", ""),
+                        ),
+                    )
+                    filtered_students += 1
+
+            total_label.config(
+                text=f"Showing {filtered_students} of {len(self.attendance_system.student_roster)} students"
+            )
+
+        def on_search_change(event=None):
+            update_student_view(search_entry.get())
+
+        search_entry.bind("<KeyRelease>", on_search_change)
+        update_student_view()
+
+    # ----------------- Daily Report -----------------
+
+    def show_daily_report(self):
+        self.clear_content_area()
+
+        tk.Label(
+            self.content_area,
+            text="Daily Attendance Report",
+            font=("Arial", 18, "bold"),
+            bg="white",
+        ).pack(pady=20)
+
+        today = datetime.now().strftime("%Y-%m-%d")
+        tk.Label(
+            self.content_area, text=f"Date: {today}", font=("Arial", 12), bg="white"
+        ).pack(pady=5)
+
+        search_frame = tk.Frame(self.content_area, bg="white")
+        search_frame.pack(pady=5, padx=20, fill="x")
+
+        tk.Label(search_frame, text="Search Student:", font=("Arial", 11), bg="white").pack(
+            side="left", padx=(0, 5)
+        )
+        search_entry = tk.Entry(search_frame, font=("Arial", 11), width=30)
+        search_entry.pack(side="left")
+
+        tree_frame = tk.Frame(self.content_area, bg="white")
+        tree_frame.pack(pady=10, padx=20, fill="both", expand=True)
+
+        scrollbar = ttk.Scrollbar(tree_frame)
+        scrollbar.pack(side="right", fill="y")
+
+        tree = ttk.Treeview(
+            tree_frame,
+            columns=("ID", "Name", "Section", "Year", "Status", "Time"),
+            show="headings",
+            yscrollcommand=scrollbar.set,
+            height=12,
+        )
+        tree.heading("ID", text="Student ID")
+        tree.heading("Name", text="Name")
+        tree.heading("Section", text="Section")
+        tree.heading("Year", text="Year Level")
+        tree.heading("Status", text="Status")
+        tree.heading("Time", text="Time")
+
+        tree.column("ID", width=150)
+        tree.column("Name", width=200)
+        tree.column("Section", width=120)
+        tree.column("Year", width=80)
+        tree.column("Status", width=100)
+        tree.column("Time", width=100)
+
+        tree.pack(side="left", fill="both", expand=True)
+        scrollbar.config(command=tree.yview)
+
+        total_label = tk.Label(
+            self.content_area,
+            text="",
+            font=("Arial", 12, "bold"),
+            bg="white",
+        )
+        total_label.pack(pady=10)
+
+        def update_report_view(search_text=""):
+            for item in tree.get_children():
+                tree.delete(item)
+            search_text = search_text.strip().lower()
+            records = self.attendance_system.get_daily_report(today)
+
+            filtered_records = 0
+            for record in records:
+                name = record.get("name", "").lower()
+                sid = record.get("student_id", "").lower()
+                section_val = str(record.get("section", "")).lower()
+                year_val = str(record.get("year_level", "")).lower()
+                status_val = str(record.get("status", "")).lower()
+
+                # match across multiple fields so the daily search behaves like
+                # other screens (name / id / section / year / status)
+                if (
+                    not search_text
+                    or search_text in name
+                    or search_text in sid
+                    or search_text in section_val
+                    or search_text in year_val
+                    or search_text in status_val
+                ):
+                    tree.insert(
+                        "",
+                        "end",
+                        values=(
+                            record["student_id"],
+                            record["name"],
+                            record.get("section", ""),
+                            record.get("year_level", ""),
+                            record["status"],
+                            record["time"],
+                        ),
+                    )
+                    filtered_records += 1
+
+            total_label.config(
+                text=f"Showing {filtered_records} of {len(records)} records today"
+            )
+
+        # Delete selected attendance record (safety: confirmation dialog)
+        def delete_selected_record():
+            sel = tree.selection()
+            if not sel:
+                messagebox.showwarning("Delete", "Please select a record in the table to delete.")
+                return
+
+            item = sel[0]
+            values = tree.item(item, "values")
+            # values layout: (student_id, name, section, year_level, status, time)
+            sid, name_val, section_val, year_val, status_val, time_val = values
+
+            if not messagebox.askyesno(
+                "Confirm deletion",
+                f"Delete attendance for {name_val} ({sid}) on {today} {time_val}? This cannot be undone.",
+            ):
+                return
+
+            # Remove matching record from the attendance log
+            removed = False
+            for i, rec in enumerate(self.attendance_system.attendance_log):
+                if (
+                    rec.get("student_id") == sid
+                    and rec.get("date") == today
+                    and rec.get("time") == time_val
+                    and rec.get("status") == status_val
+                ):
+                    # remove first exact match
+                    del self.attendance_system.attendance_log[i]
+                    removed = True
+                    break
+
+            if removed:
+                self.attendance_system._save_attendance()
+                messagebox.showinfo("Deleted", "Attendance record deleted.")
+                update_report_view(search_entry.get())
+            else:
+                messagebox.showerror("Error", "Could not find the selected record in the data file.")
+
+        # Delete button for the daily report (for correcting misclicks)
+        tk.Button(
+            self.content_area,
+            text="Delete Selected",
+            font=("Arial", 11),
+            bg="#ff6666",
+            fg="white",
+            cursor="hand2",
+            command=delete_selected_record,
+        ).pack(pady=(0, 10))
+
+        def on_search_change(event=None):
+            # call update with current entry text
+            update_report_view(search_entry.get())
+
+        # Bind to both typing and Enter so search acts like other views
+        search_entry.bind("<KeyRelease>", on_search_change)
+        search_entry.bind("<Return>", on_search_change)
+        update_report_view()
+
+    # ----------------- Student History -----------------
+
+    def show_student_history(self):
+        self.clear_content_area()
+
+        tk.Label(
+            self.content_area,
+            text="Student Attendance History",
+            font=("Arial", 18, "bold"),
+            bg="white",
+        ).pack(pady=20)
+
+        search_container = tk.Frame(self.content_area, bg="white")
+        search_container.pack(pady=10, padx=20, fill="x")
+
+        tk.Label(search_container, text="Search Student:", font=("Arial", 11), bg="white").pack(
+            side="left", padx=5
+        )
+        search_entry = tk.Entry(search_container, font=("Arial", 11), width=25)
+        search_entry.pack(side="left", padx=5)
+
+        list_container = tk.Frame(self.content_area, bg="white")
+        list_container.pack(pady=5, padx=20, fill="x")
+
+        tk.Label(list_container, text="Matching Students:", font=("Arial", 10), bg="white").pack(
+            anchor="w", padx=5
+        )
+
+        listbox_frame = tk.Frame(list_container, bg="white")
+        listbox_frame.pack(fill="x", padx=5)
+
+        listbox_scrollbar = ttk.Scrollbar(listbox_frame)
+        listbox_scrollbar.pack(side="right", fill="y")
+
+        student_listbox = tk.Listbox(
+            listbox_frame,
+            font=("Arial", 10),
+            height=5,
+            width=50,
+            yscrollcommand=listbox_scrollbar.set,
+        )
+        student_listbox.pack(side="left", fill="both", expand=True)
+        listbox_scrollbar.config(command=student_listbox.yview)
+
+        id_frame = tk.Frame(self.content_area, bg="white")
+        id_frame.pack(pady=10, padx=20, fill="x")
+
+        tk.Label(id_frame, text="Selected Student ID:", font=("Arial", 11), bg="white").pack(
+            side="left", padx=5
+        )
+        student_id_entry = tk.Entry(id_frame, font=("Arial", 11), width=25)
+        student_id_entry.pack(side="left", padx=5)
+        student_id_entry.config(state="readonly")
+
+        tree_frame = tk.Frame(self.content_area, bg="white")
+        tree_frame.pack(pady=10, padx=20, fill="both", expand=True)
+
+        scrollbar = ttk.Scrollbar(tree_frame)
+        scrollbar.pack(side="right", fill="y")
+
+        tree = ttk.Treeview(
+            tree_frame,
+            columns=("Date", "Time", "Status", "Marked By"),
+            show="headings",
+            yscrollcommand=scrollbar.set,
+            height=12,
+        )
+        tree.heading("Date", text="Date")
+        tree.heading("Time", text="Time")
+        tree.heading("Status", text="Status")
+        tree.heading("Marked By", text="Marked By")
+
+        tree.column("Date", width=150)
+        tree.column("Time", width=150)
+        tree.column("Status", width=100)
+        tree.column("Marked By", width=150)
+
+        tree.pack(side="left", fill="both", expand=True)
+        scrollbar.config(command=tree.yview)
+
+        def update_student_list(search_text=""):
+            student_listbox.delete(0, tk.END)
+            search_text = search_text.strip().lower()
+
+            for sid, info in self.attendance_system.student_roster.items():
+                name = info.get("name", "").lower()
+                if not search_text or search_text in name or search_text in sid:
+                    display_text = f"{info.get('name', 'Unknown')} ({sid})"
+                    student_listbox.insert(tk.END, display_text)
+
+        def on_search_change(event=None):
+            update_student_list(search_entry.get())
+
+        def on_student_select(event=None):
+            selection = student_listbox.curselection()
+            if selection:
+                selected_text = student_listbox.get(selection[0])
+                sid = selected_text.split("(")[-1].rstrip(")")
+
+                student_id_entry.config(state="normal")
+                student_id_entry.delete(0, tk.END)
+                student_id_entry.insert(0, sid)
+                student_id_entry.config(state="readonly")
+
+                search_history(sid)
+
+        def search_history(student_id=None):
+            try:
+                if student_id is None:
+                    student_id = student_id_entry.get().strip()
+
+                if not student_id:
+                    messagebox.showwarning(
+                        "Warning", "Please select or enter a Student ID"
+                    )
+                    return
+
+                for item in tree.get_children():
+                    tree.delete(item)
+
+                history = self.attendance_system.get_student_attendance_history(
+                    student_id
+                )
+
+                for record in history:
+                    tree.insert(
+                        "",
+                        "end",
+                        values=(
+                            record["date"],
+                            record["time"],
+                            record["status"],
+                            record["marked_by"],
+                        ),
+                    )
+
+                if not history:
+                    messagebox.showinfo(
+                        "Info", "No attendance records found for this student"
+                    )
+
+            except Exception as e:
+                messagebox.showerror("Error", f"Search error: {str(e)}")
+
+        search_entry.bind("<KeyRelease>", on_search_change)
+        student_listbox.bind("<Button-1>", on_student_select)
+        update_student_list()
+
+        tk.Button(
+            id_frame,
+            text="Search",
+            font=("Arial", 11),
+            bg=self.primary_color,
+            fg="white",
+            cursor="hand2",
+            command=search_history,
+        ).pack(side="left", padx=5)
+
+    # ----------------- Statistics -----------------
+
+    def show_statistics(self):
+        self.clear_content_area()
+
+        tk.Label(
+            self.content_area,
+            text="Attendance Statistics",
+            font=("Arial", 18, "bold"),
+            bg="white",
+        ).pack(pady=20)
+
+        stats = self.attendance_system.get_statistics()
+
+        stats_frame = tk.Frame(self.content_area, bg="white")
+        stats_frame.pack(pady=30)
+
+        stat_items = [
+            ("Total Students", stats.get("total_students", 0), self.primary_color),
+            ("Total Records", stats.get("total_records", 0), self.primary_color),
+            ("Present Today", stats.get("present_today", 0), self.success_color),
+            ("Absent Today", stats.get("absent_today", 0), self.danger_color),
+            ("Late Today", stats.get("late_today", 0), "#FF9800"),
+            (
+                "Attendance Rate",
+                f"{stats.get('attendance_rate', 0)}%",
+                self.success_color,
+            ),
+        ]
+
+        row = 0
+        col = 0
+        for label, value, color in stat_items:
+            card = tk.Frame(stats_frame, bg=color, width=200, height=120)
+            card.grid(row=row, column=col, padx=15, pady=15)
+            card.pack_propagate(False)
+
+            tk.Label(
+                card, text=str(value), font=("Arial", 28, "bold"), bg=color, fg="white"
+            ).pack(pady=(20, 5))
+            tk.Label(card, text=label, font=("Arial", 11), bg=color, fg="white").pack()
+
+            col += 1
+            if col > 2:
+                col = 0
+                row += 1
+
+        tk.Button(
+            self.content_area,
+            text="Refresh Statistics",
+            font=("Arial", 11),
+            bg=self.primary_color,
+            fg="white",
+            cursor="hand2",
+            command=self.show_statistics,
+        ).pack(pady=20)
+
+    # ----------------- Fingerprint Simulation + Handler -----------------
+
+    def simulate_random_fingerprint(self) -> str:
+        """Generate a random fingerprint ID like FP-000123."""
+        num = random.randint(1, 999999)
+        return f"FP-{num:06d}"
+
+    def handle_fingerprint_scan(self, fingerprint_id: str):
+        """Called from Fingerbee thread OR from simulated scans."""
+        scanned_value = fingerprint_id.strip()
+        print(f"[Fingerprint Scan] Received: {scanned_value}")
+        # Show UI indicator briefly that a scan happened
+        try:
+            self.set_fp_scan_status(f"Scanned: {scanned_value}", fg="blue", timeout=2500)
+        except Exception:
+            pass
+
+        # If fingerprint attendance UI is open, append a short line to its log widget
+        try:
+            log_widget = getattr(self, "fp_attendance_log", None)
+            if log_widget is not None:
+                ts = datetime.now().strftime("%H:%M:%S")
+                # append on GUI thread
+                def _append():
+                    try:
+                        log_widget.insert(tk.END, f"{ts} - Scanned: {scanned_value}\n")
+                        log_widget.see(tk.END)
+                    except Exception:
+                        pass
+
+                self.root.after(0, _append)
+        except Exception:
+            pass
+
+        # 1) Enrollment mode: assign next scan to selected student
+        if self.enroll_mode and self.enroll_target_student_id:
+            target_id = self.enroll_target_student_id
+
+            def do_enroll():
+                # Register only: assign fingerprint to the selected student and do NOT mark attendance.
+                success, msg = self.attendance_system.set_fingerprint(target_id, scanned_value)
+                if success:
+                    if self.enroll_status_label:
+                        self.enroll_status_label.config(
+                            text=f"Fingerprint registered for {target_id}: {scanned_value}",
+                            fg="green",
+                        )
+                    self.set_fp_scan_status(f"Enrolled {target_id}", fg="green", timeout=4000)
+                    messagebox.showinfo(
+                        "Enrollment Success",
+                        f"Fingerprint '{scanned_value}' saved for student {target_id}.",
+                    )
+                else:
+                    if self.enroll_status_label:
+                        self.enroll_status_label.config(text=f"Enrollment failed: {msg}", fg="red")
+                    messagebox.showerror("Enrollment Error", msg)
+
+                # Exit enrollment mode
+                self.enroll_mode = False
+                self.enroll_target_student_id = None
+
+            self.root.after(0, do_enroll)
+            return
+
+        # 2) Normal attendance mode: match fingerprint_id → student (if any)
+        matched_id = None
+        for sid, info in self.attendance_system.student_roster.items():
+            if info.get("fingerprint_id") == scanned_value:
+                matched_id = sid
+                break
+
+        if matched_id:
+            # Always mark automatically based on current time windows
+            success, msg = self.attendance_system.mark_attendance_auto(matched_id)
+
+            def show_result_auto():
+                if success:
+                    # find today's record to display chosen status
+                    today = datetime.now().strftime("%Y-%m-%d")
+                    rec = next(
+                        (
+                            r
+                            for r in reversed(self.attendance_system.attendance_log)
+                            if r.get("student_id") == matched_id and r.get("date") == today
+                        ),
+                        None,
+                    )
+                    student = self.attendance_system.student_roster[matched_id]
+                    status_text = rec.get("status") if rec else msg
+                    # show UI status
+                    color = "green" if status_text == "Present" else ("orange" if status_text == "Late" else "red")
+                    self.set_fp_scan_status(f"{student['name']}: {status_text}", fg=color, timeout=4000)
+                    messagebox.showinfo(
+                        "Fingerprint Scan",
+                        f"{student['name']} ({student['id']})\n\nMarked as {status_text}",
+                    )
+                    self.show_statistics()
+                else:
+                    self.set_fp_scan_status(f"Attendance: {msg}", fg="orange", timeout=4000)
+                    messagebox.showwarning("Attendance", msg)
+
+            self.root.after(0, show_result_auto)
+        else:
+            def show_unknown():
+                self.set_fp_scan_status(f"Unknown: {scanned_value}", fg="red", timeout=4000)
+                messagebox.showerror(
+                    "Unknown Fingerprint",
+                    f"Fingerprint not recognized:\n{scanned_value}",
+                )
+
+            self.root.after(0, show_unknown)
+
+    # ----------------- Run -----------------
+
+    def run(self):
+        self.root.mainloop()
+
+
+if __name__ == "__main__":
+    app = AttendanceGUI()
+    app.run()
